@@ -44,12 +44,22 @@ class FMStereoReceiver(gr.top_block):
         self.is_stereo      = False
         self.pilot_snr      = 0.0
         self.sig_quality_db = 0.0
+        self.current_vol    = 1.0
 
         # Blend thresholds
         self.SNR_MONO      = 1.1
-        self.SNR_STEREO    = 3.0
+        self.SNR_STEREO    = 3.5
         self.SNR_TREBLE_LO = 1.0
-        self.SNR_TREBLE_HI = 2.8
+        self.SNR_TREBLE_HI = 3
+
+        # SNR smoothing (exponential moving average with asymmetric attack/release)
+        # Attack: how quickly the smoothed SNR drops when signal deteriorates.
+        # Release: how slowly it recovers — prevents rapid flutter on weak/mobile signals.
+        # Both are per-update-cycle (50ms default).  Tune by ear like an RC time constant:
+        #   alpha=0.20 ~ 250ms time constant, alpha=0.04 ~ 1.25s time constant.
+        self.SNR_ATTACK     = 0.7   # fast drop  (~250ms)
+        self.SNR_RELEASE    = 0.4   # slow rise  (~1.25s)
+        self._smoothed_snr  = 0.0
 
         # PLL bandwidth ~50Hz
         self.pll_bw = 2 * np.pi * 50 / self.mpx_rate
@@ -389,8 +399,18 @@ class FMStereoReceiver(gr.top_block):
         noise1 = self.noise1_probe.level()
         noise2 = self.noise2_probe.level()
 
-        snr = pilot / max(noise2, 1e-12)
-        self.pilot_snr = snr
+        raw_snr = pilot / max(noise2, 1e-12)
+
+        # Asymmetric EMA: fast attack (signal drops), slow release (signal returns).
+        # This smooths out the blend/treble flutter on weak or mobile signals
+        # without making the response sluggish when tuning to a strong station.
+        alpha = self.SNR_ATTACK if raw_snr < self._smoothed_snr else self.SNR_RELEASE
+        self._smoothed_snr = alpha * raw_snr + (1.0 - alpha) * self._smoothed_snr
+        snr = self._smoothed_snr
+
+        # Expose both raw and smoothed for status display
+        self.pilot_snr      = snr
+        self.raw_snr        = raw_snr
         self.sig_quality_db = -20 * np.log10(max(noise2, 1e-12))
 
         blend_linear = np.clip(
@@ -490,7 +510,8 @@ def blend_thread(tb, stop_event, verbose=True):
                     f"\rPilot:{pilot_db:6.1f}dB  "
                     f"N1:{noise1_db:6.1f}dB  "
                     f"N2:{noise2_db:6.1f}dB  "
-                    f"SNR:{snr:7.2f}  "
+                    f"SNR:{tb.raw_snr:7.2f}  "
+                    f"sSNR:{tb.pilot_snr:7.2f}  "
                     f"Blend:{tb.current_blend:.3f}  "
                     f"Treble:{treble:.3f}  "
                     f"Phase:{tb.phase_offset:.3f}rad  "
@@ -500,7 +521,7 @@ def blend_thread(tb, stop_event, verbose=True):
                 )
         except Exception:
             pass
-        time.sleep(0.01)
+        time.sleep(0.007)
 
 
 def main():
